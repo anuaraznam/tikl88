@@ -1,0 +1,8 @@
+# Supabase CLI configuration.
+# Guest checkout is supported; the function verifies optional member JWTs itself.
+[functions.create-checkout]
+verify_jwt = false
+
+# The reservation cleanup endpoint uses its own RESERVATION_CRON_SECRET.
+[functions.release-expired-reservations]
+verify_jwt = false
