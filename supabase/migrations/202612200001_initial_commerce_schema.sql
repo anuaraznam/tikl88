@@ -234,65 +234,41 @@ begin
   end if;
   if p_shipping_fee_sen < 0 then raise exception 'Invalid shipping fee'; end if;
 
-  -- Lock variants in stable UUID order to reduce deadlock risk.
+  -- Lock every requested variant in stable UUID order before validating quantities.
   for v_variant in
-    select pv.id, pv.product_id, pv.size_option_id, pv.colour_option_id,
-           pv.sku, pv.price_sen, pv.stock_on_hand, pv.stock_reserved,
-           p.name as product_name, gt.name as garment_name,
-           so.display_name as size_label, co.name as colour_label
+    select pv.id
     from public.product_variants pv
-    join public.products p on p.id = pv.product_id and p.status = 'active'
-    join public.garment_types gt on gt.id = p.garment_type_id and gt.active
-    join public.size_options so on so.id = pv.size_option_id and so.active
-    left join public.colour_options co on co.id = pv.colour_option_id
-    where pv.id in (
-      select distinct (x->>'variant_id')::uuid
-      from jsonb_array_elements(p_items) x
-    )
+    where pv.id in (select distinct (x->>'variant_id')::uuid from jsonb_array_elements(p_items) x)
     order by pv.id
-    for update of pv
+    for update
   loop
-    if not v_variant.id is null then null; end if;
+    null;
   end loop;
 
-  -- Validate each requested line and reserve atomically.
+  -- Validate availability and calculate totals using database prices.
+  -- The Edge Function coalesces duplicate variant IDs before calling this RPC.
   for v_item in select value from jsonb_array_elements(p_items)
   loop
     v_qty := (v_item->>'quantity')::integer;
     if v_qty < 1 or v_qty > 20 then raise exception 'Quantity must be between 1 and 20'; end if;
-    select pv.id, pv.product_id, pv.size_option_id, pv.colour_option_id,
-           pv.sku, pv.price_sen, pv.stock_on_hand, pv.stock_reserved,
-           p.name as product_name, gt.name as garment_name,
-           so.display_name as size_label, co.name as colour_label
+    select pv.id, pv.sku, pv.price_sen, pv.stock_on_hand, pv.stock_reserved
       into v_variant
     from public.product_variants pv
     join public.products p on p.id = pv.product_id and p.status = 'active'
     join public.garment_types gt on gt.id = p.garment_type_id and gt.active
     join public.size_options so on so.id = pv.size_option_id and so.active
-    left join public.colour_options co on co.id = pv.colour_option_id
-    where pv.id = (v_item->>'variant_id')::uuid and pv.active
-    for update of pv;
+    where pv.id = (v_item->>'variant_id')::uuid and pv.active;
     if not found then raise exception 'A selected item is unavailable'; end if;
     if v_variant.stock_on_hand - v_variant.stock_reserved < v_qty then
       raise exception 'Insufficient stock for SKU %', v_variant.sku;
     end if;
-    v_line := v_variant.price_sen * v_qty;
-    v_subtotal := v_subtotal + v_line;
-    update public.product_variants
-      set stock_reserved = stock_reserved + v_qty
-      where id = v_variant.id;
-    insert into public.order_items(order_id, variant_id, product_name, garment_name, sku,
-      size_label, colour_label, unit_price_sen, quantity, line_total_sen)
-    values (v_order_id, v_variant.id, v_variant.product_name, v_variant.garment_name,
-      v_variant.sku, v_variant.size_label, v_variant.colour_label,
-      v_variant.price_sen, v_qty, v_line);
-    insert into public.inventory_movements(variant_id, order_id, movement_type, quantity_change, note)
-    values (v_variant.id, v_order_id, 'reserved', v_qty, 'Checkout stock reservation');
+    v_subtotal := v_subtotal + (v_variant.price_sen * v_qty);
   end loop;
 
   v_total := v_subtotal + p_shipping_fee_sen;
   v_order_number := 'TKL-' || to_char(now(), 'YYMMDD') || '-' || lpad(nextval('public.order_number_seq')::text, 6, '0');
 
+  -- Create the parent row before order_items and inventory_movements (both have FKs to it).
   insert into public.orders(id, order_number, user_id, guest_token_hash,
     customer_name, customer_email, customer_phone, shipping_address1, shipping_address2,
     shipping_city, shipping_state, shipping_postcode, shipping_country,
@@ -303,6 +279,34 @@ begin
     trim(p_customer->>'city'), trim(p_customer->>'state'), trim(p_customer->>'postcode'),
     coalesce(nullif(p_customer->>'country',''),'MY'),
     v_subtotal, p_shipping_fee_sen, v_total, v_expires);
+
+  -- All variant rows remain locked for this transaction, so reservation is atomic.
+  for v_item in select value from jsonb_array_elements(p_items)
+  loop
+    v_qty := (v_item->>'quantity')::integer;
+    select pv.id, pv.product_id, pv.size_option_id, pv.colour_option_id,
+           pv.sku, pv.price_sen, p.name as product_name, gt.name as garment_name,
+           so.display_name as size_label, co.name as colour_label
+      into v_variant
+    from public.product_variants pv
+    join public.products p on p.id = pv.product_id
+    join public.garment_types gt on gt.id = p.garment_type_id
+    join public.size_options so on so.id = pv.size_option_id
+    left join public.colour_options co on co.id = pv.colour_option_id
+    where pv.id = (v_item->>'variant_id')::uuid;
+
+    update public.product_variants
+      set stock_reserved = stock_reserved + v_qty
+      where id = v_variant.id;
+    v_line := v_variant.price_sen * v_qty;
+    insert into public.order_items(order_id, variant_id, product_name, garment_name, sku,
+      size_label, colour_label, unit_price_sen, quantity, line_total_sen)
+    values (v_order_id, v_variant.id, v_variant.product_name, v_variant.garment_name,
+      v_variant.sku, v_variant.size_label, v_variant.colour_label,
+      v_variant.price_sen, v_qty, v_line);
+    insert into public.inventory_movements(variant_id, order_id, movement_type, quantity_change, note)
+    values (v_variant.id, v_order_id, 'reserved', v_qty, 'Checkout stock reservation');
+  end loop;
 
   return query select v_order_id, v_order_number, v_subtotal, v_total, v_expires;
 end;
