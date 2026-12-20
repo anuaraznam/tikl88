@@ -16,7 +16,7 @@ This directory contains the first commerce schema and Edge Functions for the Roy
 - The current checkout endpoint creates a pending order and reserves stock. It does **not** collect payment. A payment provider, signed webhook handler, payment reconciliation and refund flow must be implemented before accepting real payments.
 - Guest access tokens are returned once and only their SHA-256 hash is stored. Do not log or expose the token. A guest order-status endpoint must verify this token before returning order data.
 - Reservation cleanup must be scheduled by a trusted scheduler using `RESERVATION_CRON_SECRET`. Do not expose the cleanup RPC to browser clients.
-- Configure `CHECKOUT_ALLOWED_ORIGIN` to the exact production/development site origin before deployment. The default wildcard is for local development only.
+- Configure `CHECKOUT_ALLOWED_ORIGIN` to the exact production/development site origin before deployment. If unset, the function sends a restrictive `null` origin rather than allowing every browser origin.
 
 ## Required Edge Function secrets
 
