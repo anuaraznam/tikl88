@@ -84,7 +84,8 @@ Deno.serve(async (req) => {
       return json({ error: "Enter a valid Malaysian postcode." }, 400);
     }
 
-    const items = cart.map((line: any) => {
+    const quantities = new Map<string, number>();
+    for (const line of cart) {
       if (!line || typeof line.variant_id !== "string" ||
           !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(line.variant_id)) {
         throw new Error("The cart contains an invalid item.");
@@ -93,8 +94,11 @@ Deno.serve(async (req) => {
       if (!Number.isInteger(quantity) || quantity < 1 || quantity > 20) {
         throw new Error("Each item quantity must be between 1 and 20.");
       }
-      return { variant_id: line.variant_id, quantity };
-    });
+      const combined = (quantities.get(line.variant_id) ?? 0) + quantity;
+      if (combined > 20) throw new Error("Combined quantity for an item cannot exceed 20.");
+      quantities.set(line.variant_id, combined);
+    }
+    const items = Array.from(quantities, ([variant_id, quantity]) => ({ variant_id, quantity }));
 
     const { data: rate, error: rateError } = await service
       .from("shipping_rates")
